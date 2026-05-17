@@ -1,0 +1,28 @@
+# Build output
+build/
+dist/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs
+*.log
+copy_trader_crash.log
+
+# Local configuration
+copy_trader_config.json
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE/editor files
+.idea/
+.vscode/
+
+# OS files
+Thumbs.db
+.DS_Store

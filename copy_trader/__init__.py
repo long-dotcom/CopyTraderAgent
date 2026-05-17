@@ -1,0 +1,1 @@
+"""CopyTraderAgent package."""
