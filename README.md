@@ -1,5 +1,7 @@
 # CopyTraderAgent
 
+[中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
 CopyTraderAgent is a Windows desktop copy-trading manager for MetaTrader 5.
 
 It supports one master account and multiple child accounts. The master side can either copy to local child terminals directly or publish trade events through Redis so child terminals on other machines can execute them independently.
@@ -19,9 +21,10 @@ It supports one master account and multiple child accounts. The master side can 
 - Strict symbol mapping: unmapped symbols are ignored.
 - Optional master Magic filter.
 - Per-child Magic, slippage, and comment template.
-- Comment template supports `COPY:{master_ticket}`.
+- Comment template is required for enabled child accounts and must include `{master_ticket}`; `COPY:{master_ticket}` is recommended.
 - Failed child execution is retried and does not block other child accounts.
 - GUI configuration, logs, and one-exe build workflow.
+- GUI language support for Chinese and English.
 
 ## Run Modes
 
@@ -59,7 +62,7 @@ EURUSD=EURUSDm
 
 If the master opens `GBPUSD` and the child has no `GBPUSD=...` mapping, that trade is skipped.
 
-Comment template example:
+Comment template is required for reliable position binding. Recommended example:
 
 ```text
 COPY:{master_ticket}
@@ -110,6 +113,7 @@ For open-source usage, commit `copy_trader_config.example.json` and keep the rea
 Main settings:
 
 - Run mode
+- UI language (`zh` or `en`)
 - Redis URL
 - Redis event stream
 - Redis result stream
@@ -125,6 +129,9 @@ Main settings:
 - Poll interval
 - Retry count
 - Retry delay
+- GUI log max lines
+- Redis stream max length
+- Child error memory max length
 
 ## Requirements
 

@@ -33,6 +33,8 @@ class CopyTraderEngine:
     def __init__(self, config_path: Path = CONFIG_PATH) -> None:
         self.config_path = config_path
         self.config = load_config(config_path)
+        self._validate_config()
+        self.config_mtime = self._config_mtime()
         self.child_states: dict[str, ChildState] = {}
         self.master_snapshot: Snapshot | None = None
         self.running = True
@@ -51,6 +53,7 @@ class CopyTraderEngine:
                 str(settings.get("redis_url")),
                 str(settings.get("event_stream")),
                 str(settings.get("result_stream")),
+                int(settings.get("redis_stream_maxlen") or 0),
             )
         if self.mode == "child_executor":
             self._run_child_executor()
@@ -63,6 +66,8 @@ class CopyTraderEngine:
         )
         while self.running:
             try:
+                self._reload_config_if_changed()
+                settings = self.config["settings"]
                 current = self._read_master_snapshot()
                 self._process_changes(self.master_snapshot, current)
                 self.master_snapshot = current
@@ -78,11 +83,35 @@ class CopyTraderEngine:
         LOGGER.info("child executor listening stream=%s start_id=%s", settings.get("event_stream"), last_id)
         while self.running:
             try:
+                self._reload_config_if_changed()
                 for message_id, event in self.bus.read_events(last_id):
                     last_id = message_id
                     self._execute_redis_event(message_id, event)
             except Exception:
                 LOGGER.exception("child executor loop failed")
+
+    def _config_mtime(self) -> float | None:
+        try:
+            return self.config_path.stat().st_mtime
+        except OSError:
+            return None
+
+    def _reload_config_if_changed(self) -> None:
+        current_mtime = self._config_mtime()
+        if current_mtime is None or current_mtime == self.config_mtime:
+            return
+
+        previous_mode = self.mode
+        next_config = load_config(self.config_path)
+        self._validate_config(next_config)
+        self.config = next_config
+        self.config_mtime = current_mtime
+        self.mode = str(self.config["settings"].get("run_mode", "local"))
+        if self.bus is not None:
+            self.bus.stream_maxlen = max(0, int(self.config["settings"].get("redis_stream_maxlen") or 0))
+        LOGGER.info("configuration reloaded path=%s", self.config_path)
+        if self.mode != previous_mode:
+            LOGGER.warning("run_mode changed from %s to %s; restart the engine to fully apply mode changes", previous_mode, self.mode)
 
     def _publish_event(self, event_type: str, master_ticket: str, payload: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
         if self.bus is None:
@@ -106,7 +135,8 @@ class CopyTraderEngine:
         for child in self._enabled_children():
             try:
                 if event_type == "position_open":
-                    self._execute_child(child, lambda mt5, c=child: self._open_child_position(mt5, c, master_ticket, payload))
+                    source_order_ticket = str(event.get("source_order_ticket") or "") or None
+                    self._execute_child(child, lambda mt5, c=child: self._open_child_position(mt5, c, master_ticket, payload, source_order_ticket))
                 elif event_type == "position_add":
                     self._execute_child(child, lambda mt5, c=child: self._open_child_position(mt5, c, master_ticket, payload))
                 elif event_type == "position_reduce":
@@ -153,7 +183,8 @@ class CopyTraderEngine:
         for ticket, position in current.positions.items():
             old = previous.positions.get(ticket)
             if old is None:
-                self._broadcast_open_position(ticket, position)
+                source_order_ticket = self._source_order_ticket_for_position(position, previous.orders, current.orders)
+                self._broadcast_open_position(ticket, position, source_order_ticket)
             else:
                 self._broadcast_position_update(ticket, old, position)
 
@@ -175,19 +206,68 @@ class CopyTraderEngine:
     def _enabled_children(self) -> list[dict[str, Any]]:
         return [child for child in self.config.get("children", []) if child.get("enabled", True)]
 
+    def _validate_config(self, config: dict[str, Any] | None = None) -> None:
+        config = config or self.config
+        problems = []
+        for child in config.get("children", []):
+            if not child.get("enabled", True):
+                continue
+            template = str(child.get("comment_template") or "").strip()
+            if "{master_ticket}" not in template:
+                label = child.get("name") or child.get("account") or child.get("mt5_path") or "child"
+                problems.append(f"{label}: comment_template is required and must contain {{master_ticket}}")
+        if problems:
+            raise RuntimeError("; ".join(problems))
+
     def _state_for(self, child: dict[str, Any]) -> ChildState:
         key = str(child.get("account") or child.get("name") or child.get("mt5_path"))
         if key not in self.child_states:
             self.child_states[key] = ChildState()
         return self.child_states[key]
 
-    def _broadcast_open_position(self, master_ticket: str, position: dict[str, Any]) -> None:
-        LOGGER.info("master open position ticket=%s symbol=%s volume=%s", master_ticket, position.get("symbol"), position.get("volume"))
+    def _source_order_ticket_for_position(
+        self,
+        position: dict[str, Any],
+        previous_orders: dict[str, dict[str, Any]],
+        current_orders: dict[str, dict[str, Any]],
+    ) -> str | None:
+        for order_ticket, order in previous_orders.items():
+            if order_ticket in current_orders:
+                continue
+            if self._order_matches_position(order, position):
+                return order_ticket
+        return None
+
+    @staticmethod
+    def _order_matches_position(order: dict[str, Any], position: dict[str, Any]) -> bool:
+        if str(order.get("symbol")) != str(position.get("symbol")):
+            return False
+        order_type = int(order.get("type") or -1)
+        position_type = int(position.get("type") or -1)
+        buy_pending = {2, 4, 6}
+        sell_pending = {3, 5, 7}
+        if position_type == 0 and order_type not in buy_pending:
+            return False
+        if position_type == 1 and order_type not in sell_pending:
+            return False
+        order_volume = float(order.get("volume_initial") or order.get("volume_current") or 0.0)
+        position_volume = float(position.get("volume") or 0.0)
+        return abs(order_volume - position_volume) < 1e-8
+
+    def _broadcast_open_position(self, master_ticket: str, position: dict[str, Any], source_order_ticket: str | None = None) -> None:
+        LOGGER.info(
+            "master open position ticket=%s symbol=%s volume=%s source_order=%s",
+            master_ticket,
+            position.get("symbol"),
+            position.get("volume"),
+            source_order_ticket or "-",
+        )
         if self.mode == "master_publisher":
-            self._publish_event("position_open", master_ticket, position)
+            extra = {"source_order_ticket": source_order_ticket} if source_order_ticket else None
+            self._publish_event("position_open", master_ticket, position, extra)
             return
         for child in self._enabled_children():
-            self._execute_child(child, lambda mt5, c=child: self._open_child_position(mt5, c, master_ticket, position))
+            self._execute_child(child, lambda mt5, c=child: self._open_child_position(mt5, c, master_ticket, position, source_order_ticket))
 
     def _broadcast_position_update(self, master_ticket: str, old: dict[str, Any], new: dict[str, Any]) -> None:
         old_volume = float(old.get("volume") or 0.0)
@@ -264,9 +344,17 @@ class CopyTraderEngine:
                 LOGGER.warning("child action failed child=%s attempt=%s/%s error=%s", label, attempt, attempts, exc)
                 if attempt < attempts and delay > 0:
                     time.sleep(delay)
-        self._state_for(child).last_errors.append(f"{label}: action failed after {attempts} attempts")
+        self._remember_child_error(child, f"{label}: action failed after {attempts} attempts")
 
-    def _open_child_position(self, mt5: Any, child: dict[str, Any], master_ticket: str, position: dict[str, Any]) -> None:
+    def _remember_child_error(self, child: dict[str, Any], message: str) -> None:
+        errors = self._state_for(child).last_errors
+        errors.append(message)
+        max_errors = max(1, int(self.config["settings"].get("child_error_maxlen") or 200))
+        del errors[:-max_errors]
+
+    def _open_child_position(self, mt5: Any, child: dict[str, Any], master_ticket: str, position: dict[str, Any], source_order_ticket: str | None = None) -> None:
+        if source_order_ticket and self._adopt_child_position_from_pending(mt5, child, master_ticket, position, source_order_ticket):
+            return
         child_symbol = self._map_symbol(child, str(position.get("symbol")))
         if not child_symbol:
             return
@@ -296,6 +384,63 @@ class CopyTraderEngine:
         if child_ticket:
             self._state_for(child).position_map[master_ticket] = str(child_ticket)
         LOGGER.info("child open ok child=%s master_ticket=%s child_ticket=%s volume=%s", child.get("name"), master_ticket, child_ticket, volume)
+
+    def _adopt_child_position_from_pending(
+        self,
+        mt5: Any,
+        child: dict[str, Any],
+        master_position_ticket: str,
+        position: dict[str, Any],
+        source_order_ticket: str,
+    ) -> bool:
+        state = self._state_for(child)
+        child_order_ticket = state.order_map.get(source_order_ticket)
+        if not child_order_ticket:
+            LOGGER.info(
+                "master position source_order=%s has no child pending mapping; fallback to market open child=%s master_position=%s",
+                source_order_ticket,
+                child.get("name"),
+                master_position_ticket,
+            )
+            return False
+
+        child_symbol = self._map_symbol(child, str(position.get("symbol")))
+        if not child_symbol:
+            return True
+        child_order = self._order_by_ticket(mt5, child_order_ticket)
+        if child_order is not None:
+            LOGGER.info(
+                "skip market open child=%s master_position=%s source_order=%s child_order=%s still pending",
+                child.get("name"),
+                master_position_ticket,
+                source_order_ticket,
+                child_order_ticket,
+            )
+            return True
+
+        pos_type = int(position.get("type") or 0)
+        order_type = mt5.ORDER_TYPE_BUY if pos_type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_SELL
+        child_position_ticket = self._find_child_position_ticket(mt5, child_symbol, order_type, child, source_order_ticket)
+        if child_position_ticket:
+            state.position_map[master_position_ticket] = str(child_position_ticket)
+            state.order_map.pop(source_order_ticket, None)
+            LOGGER.info(
+                "adopt child filled pending child=%s master_position=%s source_order=%s child_ticket=%s",
+                child.get("name"),
+                master_position_ticket,
+                source_order_ticket,
+                child_position_ticket,
+            )
+            return True
+
+        LOGGER.info(
+            "skip market open child=%s master_position=%s source_order=%s child_order=%s already gone but no matching child position found",
+            child.get("name"),
+            master_position_ticket,
+            source_order_ticket,
+            child_order_ticket,
+        )
+        return True
 
     def _close_child_position(self, mt5: Any, child: dict[str, Any], master_ticket: str, master_position: dict[str, Any], master_volume_delta: float) -> None:
         state = self._state_for(child)
@@ -359,12 +504,23 @@ class CopyTraderEngine:
         child_symbol = self._map_symbol(child, str(order.get("symbol")))
         if not child_symbol:
             return
+        self._ensure_symbol_selected(mt5, child_symbol)
+        order_type = int(order.get("type") or -1)
+        if order_type not in {mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_SELL_LIMIT, mt5.ORDER_TYPE_BUY_STOP, mt5.ORDER_TYPE_SELL_STOP, mt5.ORDER_TYPE_BUY_STOP_LIMIT, mt5.ORDER_TYPE_SELL_STOP_LIMIT}:
+            LOGGER.warning(
+                "skip pending create child=%s master_order=%s unsupported_pending_type=%s raw_order=%s",
+                child.get("name"),
+                master_ticket,
+                order_type,
+                self._request_for_log(order),
+            )
+            return
         volume = self._scaled_volume(mt5, child_symbol, float(order.get("volume_initial") or order.get("volume_current") or 0.0), child)
         request = {
             "action": mt5.TRADE_ACTION_PENDING,
             "symbol": child_symbol,
             "volume": volume,
-            "type": int(order.get("type")),
+            "type": order_type,
             "price": float(order.get("price_open") or 0.0),
             "sl": float(order.get("sl") or 0.0),
             "tp": float(order.get("tp") or 0.0),
@@ -376,9 +532,17 @@ class CopyTraderEngine:
         expiration = int(order.get("time_expiration") or 0)
         if expiration:
             request["expiration"] = expiration
-        result = self._send_with_filling_modes(mt5, request)
+        stoplimit = float(order.get("price_stoplimit") or order.get("stoplimit") or 0.0)
+        if stoplimit:
+            request["stoplimit"] = stoplimit
+        result = mt5.order_send(request)
         if not self._successful(result):
-            raise RuntimeError(f"pending create failed retcode={getattr(result, 'retcode', None)} comment={getattr(result, 'comment', '')}")
+            raise RuntimeError(
+                "pending create failed "
+                f"retcode={getattr(result, 'retcode', None)} "
+                f"comment={getattr(result, 'comment', '')} "
+                f"request={self._request_for_log(request)}"
+            )
         child_order = getattr(result, "order", None)
         if child_order:
             self._state_for(child).order_map[master_ticket] = str(child_order)
@@ -398,9 +562,17 @@ class CopyTraderEngine:
         expiration = int(order.get("time_expiration") or 0)
         if expiration:
             request["expiration"] = expiration
+        stoplimit = float(order.get("price_stoplimit") or order.get("stoplimit") or 0.0)
+        if stoplimit:
+            request["stoplimit"] = stoplimit
         result = mt5.order_send(request)
         if not self._successful(result):
-            raise RuntimeError(f"pending modify failed retcode={getattr(result, 'retcode', None)} comment={getattr(result, 'comment', '')}")
+            raise RuntimeError(
+                "pending modify failed "
+                f"retcode={getattr(result, 'retcode', None)} "
+                f"comment={getattr(result, 'comment', '')} "
+                f"request={self._request_for_log(request)}"
+            )
 
     def _remove_child_order(self, mt5: Any, child: dict[str, Any], master_ticket: str) -> None:
         state = self._state_for(child)
@@ -415,12 +587,20 @@ class CopyTraderEngine:
     def _map_symbol(self, child: dict[str, Any], master_symbol: str) -> str | None:
         mapped = child.get("symbol_map", {}).get(master_symbol)
         if not mapped:
-            LOGGER.info("skip child=%s master_symbol=%s reason=no symbol mapping", child.get("name"), master_symbol)
+            available = ",".join(sorted(str(symbol) for symbol in (child.get("symbol_map", {}) or {}).keys()))
+            LOGGER.info(
+                "skip child=%s master_symbol=%s reason=no symbol mapping configured_symbols=%s config=%s",
+                child.get("name"),
+                master_symbol,
+                available or "-",
+                self.config_path,
+            )
             return None
         return str(mapped)
 
     def _scaled_volume(self, mt5: Any, symbol: str, master_volume: float, child: dict[str, Any]) -> float:
         raw = master_volume * float(child.get("lot_multiplier") or 1.0)
+        self._ensure_symbol_selected(mt5, symbol)
         info = mt5.symbol_info(symbol)
         if info is None:
             raise RuntimeError(f"child symbol not found: {symbol}")
@@ -431,6 +611,19 @@ class CopyTraderEngine:
         rounded = steps * step
         decimals = max(0, min(8, len(str(step).split(".")[-1]) if "." in str(step) else 0))
         return round(min(rounded, max_volume), decimals)
+
+    @staticmethod
+    def _ensure_symbol_selected(mt5: Any, symbol: str) -> None:
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            raise RuntimeError(f"child symbol not found: {symbol}")
+        if not bool(getattr(info, "visible", True)) and hasattr(mt5, "symbol_select"):
+            if not mt5.symbol_select(symbol, True):
+                raise RuntimeError(f"child symbol cannot be selected: {symbol}")
+
+    @staticmethod
+    def _request_for_log(request: dict[str, Any]) -> dict[str, Any]:
+        return {key: request[key] for key in sorted(request)}
 
     def _comment(self, child: dict[str, Any], master_ticket: str) -> str:
         template = str(child.get("comment_template") or "")
@@ -473,6 +666,13 @@ class CopyTraderEngine:
         for position in mt5.positions_get() or []:
             if str(getattr(position, "ticket", "")) == str(ticket):
                 return position
+        return None
+
+    @staticmethod
+    def _order_by_ticket(mt5: Any, ticket: str) -> Any:
+        for order in mt5.orders_get() or []:
+            if str(getattr(order, "ticket", "")) == str(ticket):
+                return order
         return None
 
     def _find_child_position_ticket(self, mt5: Any, symbol: str, order_type: int, child: dict[str, Any], master_ticket: str) -> str | None:

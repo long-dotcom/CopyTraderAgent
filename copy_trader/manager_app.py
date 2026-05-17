@@ -11,6 +11,7 @@ from typing import Any
 
 from .config_store import CONFIG_PATH, app_root, load_config, save_config
 from .default_config import DEFAULT_CONFIG
+from .i18n import SUPPORTED_LANGUAGES, normalize_language, translate
 from .processes import ProcessManager
 
 
@@ -48,6 +49,7 @@ class ManagerApp(tk.Tk):
         self._configure_dpi_and_fonts()
 
         self.config_data = load_config()
+        self.language = normalize_language(self.config_data.get("settings", {}).get("language"))
         self.selected_child_index = 0
         self._selecting_child = False
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -66,6 +68,9 @@ class ManagerApp(tk.Tk):
         self.after(250, self._drain_logs)
         self.after(1000, self._refresh_status_loop)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _t(self, key: str, **kwargs: object) -> str:
+        return translate(self.language, key, **kwargs)
 
     def _set_window_icon(self) -> None:
         icon = resource_path("assets/copy_trader.ico")
@@ -146,7 +151,8 @@ class ManagerApp(tk.Tk):
         style.map("Child.Treeview", background=[("selected", "#1f563b")], foreground=[("selected", "#ffffff")])
 
     def _build_layout(self) -> None:
-        shell = ttk.Frame(self, padding=(18, 16))
+        self.shell = ttk.Frame(self, padding=(18, 16))
+        shell = self.shell
         shell.pack(fill="both", expand=True)
         shell.columnconfigure(1, weight=1)
         shell.rowconfigure(1, weight=1)
@@ -155,31 +161,31 @@ class ManagerApp(tk.Tk):
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text="CopyTraderAgent", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(header, text="单主账户、多子账户、严格品种映射的 MT5 跟单器", style="SubTitle.TLabel").grid(row=1, column=0, sticky="w")
-        self.status_label = ttk.Label(header, text="停止", style="SubTitle.TLabel")
+        ttk.Label(header, text=self._t("subtitle"), style="SubTitle.TLabel").grid(row=1, column=0, sticky="w")
+        self.status_label = ttk.Label(header, text=self._t("status_stopped"), style="SubTitle.TLabel")
         self.status_label.grid(row=0, column=1, rowspan=2, padx=(8, 14))
-        ttk.Button(header, text="启动跟单", style="Accent.TButton", command=self._start_engine).grid(row=0, column=2, rowspan=2, padx=(8, 0))
-        ttk.Button(header, text="停止跟单", style="Danger.TButton", command=self._stop_engine).grid(row=0, column=3, rowspan=2, padx=(8, 0))
+        ttk.Button(header, text=self._t("start"), style="Accent.TButton", command=self._start_engine).grid(row=0, column=2, rowspan=2, padx=(8, 0))
+        ttk.Button(header, text=self._t("stop"), style="Danger.TButton", command=self._stop_engine).grid(row=0, column=3, rowspan=2, padx=(8, 0))
 
         left = ttk.Frame(shell, style="Panel.TFrame", padding=(14, 12))
         left.grid(row=1, column=0, sticky="nsw", padx=(0, 12))
         left.rowconfigure(1, weight=1)
         left.columnconfigure(0, weight=1)
         left.columnconfigure(1, weight=1)
-        ttk.Label(left, text="子账户", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 9))
+        ttk.Label(left, text=self._t("children"), style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 9))
         self.child_tree = ttk.Treeview(left, columns=("enabled", "multiplier", "maps"), show="tree headings", style="Child.Treeview", height=18)
-        self.child_tree.heading("#0", text="名称")
-        self.child_tree.heading("enabled", text="启用")
-        self.child_tree.heading("multiplier", text="倍数")
-        self.child_tree.heading("maps", text="映射")
+        self.child_tree.heading("#0", text=self._t("name"))
+        self.child_tree.heading("enabled", text=self._t("enabled"))
+        self.child_tree.heading("multiplier", text=self._t("multiplier"))
+        self.child_tree.heading("maps", text=self._t("maps"))
         self.child_tree.column("#0", width=150)
         self.child_tree.column("enabled", width=58, anchor="center", stretch=False)
         self.child_tree.column("multiplier", width=70, anchor="center", stretch=False)
         self.child_tree.column("maps", width=62, anchor="center", stretch=False)
         self.child_tree.grid(row=1, column=0, columnspan=2, sticky="nsew")
         self.child_tree.bind("<<TreeviewSelect>>", self._on_tree_select)
-        ttk.Button(left, text="新增子账户", command=self._add_child).grid(row=2, column=0, sticky="ew", pady=(10, 0), padx=(0, 6))
-        ttk.Button(left, text="删除子账户", command=self._delete_child).grid(row=2, column=1, sticky="ew", pady=(10, 0), padx=(6, 0))
+        ttk.Button(left, text=self._t("add_child"), command=self._add_child).grid(row=2, column=0, sticky="ew", pady=(10, 0), padx=(0, 6))
+        ttk.Button(left, text=self._t("delete_child"), command=self._delete_child).grid(row=2, column=1, sticky="ew", pady=(10, 0), padx=(6, 0))
 
         right = ttk.Frame(shell)
         right.grid(row=1, column=1, sticky="nsew")
@@ -202,7 +208,7 @@ class ManagerApp(tk.Tk):
         log_panel.grid(row=3, column=0, sticky="nsew")
         log_panel.rowconfigure(1, weight=1)
         log_panel.columnconfigure(0, weight=1)
-        ttk.Label(log_panel, text="运行日志", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(log_panel, text=self._t("logs"), style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
         self.log_text = tk.Text(
             log_panel,
             height=18,
@@ -223,45 +229,46 @@ class ManagerApp(tk.Tk):
     def _build_settings_panel(self) -> None:
         self.settings_panel.columnconfigure(1, weight=1)
         self.settings_panel.columnconfigure(3, weight=1)
-        ttk.Label(self.settings_panel, text="全局设置", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
-        self._combo(self.settings_panel, self.setting_vars, "运行模式", "run_mode", ["local", "master_publisher", "child_executor"], 1, 0)
-        self._entry(self.settings_panel, self.setting_vars, "Redis URL", "redis_url", 1, 2)
-        self._entry(self.settings_panel, self.setting_vars, "事件 Stream", "event_stream", 2, 0)
-        self._entry(self.settings_panel, self.setting_vars, "结果 Stream", "result_stream", 2, 2)
-        self._entry(self.settings_panel, self.setting_vars, "子端起始 ID", "executor_start_id", 3, 0)
-        self._entry(self.settings_panel, self.setting_vars, "轮询秒数", "poll_interval", 3, 2)
-        self._entry(self.settings_panel, self.setting_vars, "失败重试次数", "retry_count", 4, 0)
-        self._entry(self.settings_panel, self.setting_vars, "重试间隔秒", "retry_delay", 4, 2)
-        self._combo(self.settings_panel, self.setting_vars, "日志级别", "log_level", ["DEBUG", "INFO", "WARNING", "ERROR"], 5, 0)
+        ttk.Label(self.settings_panel, text=self._t("global_settings"), style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
+        self._combo(self.settings_panel, self.setting_vars, self._t("language"), "language", list(SUPPORTED_LANGUAGES), 1, 0)
+        self._combo(self.settings_panel, self.setting_vars, self._t("run_mode"), "run_mode", ["local", "master_publisher", "child_executor"], 1, 2)
+        self._entry(self.settings_panel, self.setting_vars, "Redis URL", "redis_url", 2, 0)
+        self._entry(self.settings_panel, self.setting_vars, self._t("event_stream"), "event_stream", 2, 2)
+        self._entry(self.settings_panel, self.setting_vars, self._t("result_stream"), "result_stream", 3, 0)
+        self._entry(self.settings_panel, self.setting_vars, self._t("executor_start_id"), "executor_start_id", 3, 2)
+        self._entry(self.settings_panel, self.setting_vars, self._t("poll_interval"), "poll_interval", 4, 0)
+        self._entry(self.settings_panel, self.setting_vars, self._t("retry_count"), "retry_count", 4, 2)
+        self._entry(self.settings_panel, self.setting_vars, self._t("retry_delay"), "retry_delay", 5, 0)
+        self._combo(self.settings_panel, self.setting_vars, self._t("log_level"), "log_level", ["DEBUG", "INFO", "WARNING", "ERROR"], 5, 2)
 
     def _build_master_panel(self) -> None:
         self.master_panel.columnconfigure(1, weight=1)
         self.master_panel.columnconfigure(3, weight=1)
-        ttk.Label(self.master_panel, text="主账户", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
-        self._entry(self.master_panel, self.master_vars, "MT5 路径", "mt5_path", 1, 0, columnspan=3)
-        ttk.Button(self.master_panel, text="选择", command=lambda: self._choose_path(self.master_vars["mt5_path"])).grid(row=1, column=3, sticky="ew", padx=(10, 0), pady=5)
-        self._check(self.master_panel, self.master_vars, "只跟指定 Magic", "filter_by_magic", 2, 0)
-        self._entry(self.master_panel, self.master_vars, "主账户 Magic", "magic", 2, 2)
+        ttk.Label(self.master_panel, text=self._t("master"), style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
+        self._entry(self.master_panel, self.master_vars, self._t("mt5_path"), "mt5_path", 1, 0, columnspan=3)
+        ttk.Button(self.master_panel, text=self._t("choose"), command=lambda: self._choose_path(self.master_vars["mt5_path"])).grid(row=1, column=3, sticky="ew", padx=(10, 0), pady=5)
+        self._check(self.master_panel, self.master_vars, self._t("filter_magic"), "filter_by_magic", 2, 0)
+        self._entry(self.master_panel, self.master_vars, self._t("master_magic"), "magic", 2, 2)
 
     def _build_child_panel(self) -> None:
         self.child_panel.columnconfigure(1, weight=1)
         self.child_panel.columnconfigure(3, weight=1)
         self.child_panel.rowconfigure(6, weight=1)
-        ttk.Label(self.child_panel, text="子账户配置", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
-        self._entry(self.child_panel, self.child_vars, "显示名", "name", 1, 0)
-        self._entry(self.child_panel, self.child_vars, "账号", "account", 1, 2)
-        self._check(self.child_panel, self.child_vars, "启用", "enabled", 2, 0)
-        self._entry(self.child_panel, self.child_vars, "跟单倍数", "lot_multiplier", 2, 2)
+        ttk.Label(self.child_panel, text=self._t("child_config"), style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
+        self._entry(self.child_panel, self.child_vars, self._t("display_name"), "name", 1, 0)
+        self._entry(self.child_panel, self.child_vars, self._t("account"), "account", 1, 2)
+        self._check(self.child_panel, self.child_vars, self._t("enabled"), "enabled", 2, 0)
+        self._entry(self.child_panel, self.child_vars, self._t("lot_multiplier"), "lot_multiplier", 2, 2)
         self._entry(self.child_panel, self.child_vars, "Magic", "magic", 3, 0)
-        self._entry(self.child_panel, self.child_vars, "最大滑点(points)", "deviation", 3, 2)
-        self._entry(self.child_panel, self.child_vars, "Comment 模板", "comment_template", 4, 0)
-        self._entry(self.child_panel, self.child_vars, "MT5 路径", "mt5_path", 5, 0, columnspan=3)
-        ttk.Button(self.child_panel, text="选择", command=lambda: self._choose_path(self.child_vars["mt5_path"])).grid(row=5, column=3, sticky="ew", padx=(10, 0), pady=5)
-        ttk.Label(self.child_panel, text="品种映射，每行 master=child；未映射严格不跟", style="Field.TLabel").grid(row=6, column=0, columnspan=4, sticky="w", pady=(5, 4))
+        self._entry(self.child_panel, self.child_vars, self._t("deviation"), "deviation", 3, 2)
+        self._entry(self.child_panel, self.child_vars, self._t("comment_template"), "comment_template", 4, 0)
+        self._entry(self.child_panel, self.child_vars, self._t("mt5_path"), "mt5_path", 5, 0, columnspan=3)
+        ttk.Button(self.child_panel, text=self._t("choose"), command=lambda: self._choose_path(self.child_vars["mt5_path"])).grid(row=5, column=3, sticky="ew", padx=(10, 0), pady=5)
+        ttk.Label(self.child_panel, text=self._t("symbol_map_help"), style="Field.TLabel").grid(row=6, column=0, columnspan=4, sticky="w", pady=(5, 4))
         self.symbol_map_text = tk.Text(self.child_panel, height=3, bg="#10161a", fg="#e7edf2", insertbackground="#e7edf2", relief="flat", padx=10, pady=6, font=("Cascadia Mono", 10))
         self.symbol_map_text.grid(row=7, column=0, columnspan=4, sticky="ew")
-        ttk.Button(self.child_panel, text="保存配置", style="Accent.TButton", command=self._save_from_form).grid(row=8, column=0, sticky="ew", pady=(10, 0))
-        ttk.Button(self.child_panel, text="测试配置", command=self._test_config).grid(row=8, column=1, columnspan=3, sticky="ew", padx=(10, 0), pady=(10, 0))
+        ttk.Button(self.child_panel, text=self._t("save_config"), style="Accent.TButton", command=self._save_from_form).grid(row=8, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(self.child_panel, text=self._t("test_config"), command=self._test_config).grid(row=8, column=1, columnspan=3, sticky="ew", padx=(10, 0), pady=(10, 0))
 
     def _entry(self, panel: ttk.Frame, store: dict[str, tk.Variable], label: str, key: str, row: int, col: int, columnspan: int = 1) -> None:
         ttk.Label(panel, text=label, style="Field.TLabel").grid(row=row, column=col, sticky="w", padx=(0, 10), pady=5)
@@ -290,8 +297,8 @@ class ManagerApp(tk.Tk):
     def _refresh_children(self) -> None:
         self.child_tree.delete(*self.child_tree.get_children())
         for index, child in enumerate(self.config_data.get("children", [])):
-            label = child.get("name") or child.get("account") or "未命名"
-            enabled = "是" if child.get("enabled", True) else "否"
+            label = child.get("name") or child.get("account") or self._t("unnamed")
+            enabled = self._t("yes") if child.get("enabled", True) else self._t("no")
             maps = len(child.get("symbol_map", {}) or {})
             self.child_tree.insert("", "end", iid=str(index), text=label, values=(enabled, child.get("lot_multiplier", 1.0), maps))
 
@@ -325,6 +332,8 @@ class ManagerApp(tk.Tk):
     def _save_from_form(self) -> None:
         try:
             settings = self.config_data["settings"]
+            previous_language = self.language
+            settings["language"] = normalize_language(self.setting_vars["language"].get())
             settings["run_mode"] = self.setting_vars["run_mode"].get()
             settings["redis_url"] = self.setting_vars["redis_url"].get()
             settings["event_stream"] = self.setting_vars["event_stream"].get()
@@ -352,11 +361,37 @@ class ManagerApp(tk.Tk):
                 else:
                     child[key] = raw
             child["symbol_map"] = self._parse_symbol_map()
+            self._validate_required_child_comments(children)
             save_config(self.config_data)
-            self._refresh_children()
-            self._log("配置已保存")
+            self.language = normalize_language(settings["language"])
+            if self.language != previous_language:
+                self._rebuild_layout()
+            else:
+                self._refresh_children()
+            self._log(self._t("config_saved"))
         except Exception as exc:
-            messagebox.showerror("保存失败", str(exc))
+            messagebox.showerror(self._t("save_failed"), str(exc))
+
+    def _validate_required_child_comments(self, children: list[dict[str, Any]]) -> None:
+        problems = []
+        for child in children:
+            if not child.get("enabled", True):
+                continue
+            template = str(child.get("comment_template") or "").strip()
+            if "{master_ticket}" not in template:
+                problems.append(self._t("child_comment_required", name=child.get("name") or self._t("unnamed")))
+        if problems:
+            raise ValueError("\n".join(problems))
+
+    def _rebuild_layout(self) -> None:
+        self.setting_vars = {}
+        self.master_vars = {}
+        self.child_vars = {}
+        self.shell.destroy()
+        self._build_layout()
+        self._load_form()
+        self._refresh_children()
+        self._select_child(self.selected_child_index)
 
     def _parse_symbol_map(self) -> dict[str, str]:
         result = {}
@@ -365,7 +400,7 @@ class ManagerApp(tk.Tk):
             if not line or line.startswith("#"):
                 continue
             if "=" not in line:
-                raise ValueError(f"品种映射格式错误: {line}")
+                raise ValueError(self._t("symbol_map_error", line=line))
             master, child = [part.strip() for part in line.split("=", 1)]
             if master and child:
                 result[master] = child
@@ -390,7 +425,7 @@ class ManagerApp(tk.Tk):
         self._select_child(max(0, self.selected_child_index - 1))
 
     def _choose_path(self, var: tk.Variable) -> None:
-        path = filedialog.askopenfilename(title="选择 terminal64.exe", filetypes=[("MT5 Terminal", "terminal64.exe"), ("Executable", "*.exe")])
+        path = filedialog.askopenfilename(title=self._t("choose_terminal"), filetypes=[("MT5 Terminal", "terminal64.exe"), (self._t("executable"), "*.exe")])
         if path:
             var.set(path)
 
@@ -399,19 +434,21 @@ class ManagerApp(tk.Tk):
         problems = []
         mode = str(self.config_data["settings"].get("run_mode", "local"))
         if mode not in {"local", "master_publisher", "child_executor"}:
-            problems.append("运行模式必须是 local、master_publisher 或 child_executor")
+            problems.append(self._t("invalid_run_mode"))
         if mode in {"local", "master_publisher"} and not Path(self.config_data["master"].get("mt5_path", "")).exists():
-            problems.append("主账户 MT5 路径不存在")
+            problems.append(self._t("master_path_missing"))
         if mode in {"local", "child_executor"}:
             for child in self.config_data.get("children", []):
                 if child.get("enabled", True) and not child.get("symbol_map"):
-                    problems.append(f"{child.get('name')} 没有品种映射")
+                    problems.append(self._t("child_map_missing", name=child.get("name")))
+                if child.get("enabled", True) and "{master_ticket}" not in str(child.get("comment_template") or ""):
+                    problems.append(self._t("child_comment_required", name=child.get("name") or self._t("unnamed")))
                 if child.get("enabled", True) and not Path(child.get("mt5_path", "")).exists():
-                    problems.append(f"{child.get('name')} MT5 路径不存在")
+                    problems.append(self._t("child_path_missing", name=child.get("name")))
         if problems:
-            messagebox.showwarning("配置检查", "\n".join(problems))
+            messagebox.showwarning(self._t("config_check"), "\n".join(problems))
         else:
-            messagebox.showinfo("配置检查", "基础配置看起来正常")
+            messagebox.showinfo(self._t("config_check"), self._t("config_ok"))
 
     def _start_engine(self) -> None:
         self._save_from_form()
@@ -431,11 +468,15 @@ class ManagerApp(tk.Tk):
         self.after(250, self._drain_logs)
 
     def _refresh_status_loop(self) -> None:
-        self.status_label.configure(text="运行中" if self.process_manager.is_running() else "停止")
+        self.status_label.configure(text=self._t("status_running") if self.process_manager.is_running() else self._t("status_stopped"))
         self.after(1000, self._refresh_status_loop)
 
     def _log(self, message: str) -> None:
         self.log_text.insert("end", message + "\n")
+        max_lines = max(100, int(self.config_data.get("settings", {}).get("gui_log_max_lines") or 2000))
+        line_count = int(float(self.log_text.index("end-1c")))
+        if line_count > max_lines:
+            self.log_text.delete("1.0", f"{line_count - max_lines + 1}.0")
         self.log_text.see("end")
 
     def _bring_to_front(self) -> None:
@@ -447,7 +488,7 @@ class ManagerApp(tk.Tk):
 
     def _on_close(self) -> None:
         if self.process_manager.is_running():
-            if not messagebox.askyesno("退出", "跟单引擎正在运行，是否停止并退出？"):
+            if not messagebox.askyesno(self._t("exit"), self._t("exit_confirm")):
                 return
         self.process_manager.stop()
         self.destroy()
